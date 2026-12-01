@@ -71,6 +71,10 @@ signalflow/
   - `components.db.status: "UP"`
 - Flyway migration executed successfully on startup (`v1 - initial schema`)
 
+Health details are hidden by default in the current configuration. The component-level
+details above describe the original deployment verification; only re-enable them for
+trusted monitoring access.
+
 ### Notes
 - Accessing `/` returns Spring Boot Whitelabel 404 because no root route is defined.
 - Operational verification should use `/actuator/health` and other actuator endpoints.
@@ -265,7 +269,6 @@ See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sq
 - `POST /api/v1/logs/batch` for efficient bulk ingestion
 ## Documentation
 
-- [Deployment Runbook](docs/deployment.md)
-- [Resume Project Notes](docs/resume.md)
+- [Deployment guide](DEPLOYMENT.md)
 - [Benchmark Guide](bench/README.md)
 
