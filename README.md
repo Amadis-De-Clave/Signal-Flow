@@ -202,11 +202,13 @@ Requires Java 17 and Maven (or just Docker if you use the build image).
 
 ```bash
 cd ingest-java
-mvn test
+mvn -Dapi.version=1.44 test
 ```
 
 The integration test uses **Testcontainers** to spin up a real PostgreSQL instance,
-so Docker must be running.
+so Docker must be running. The Docker API version flag allows the currently pinned
+Testcontainers version to work with Docker Engine 29. CI runs the same tests and
+builds the ingestion image.
 
 ---
 
