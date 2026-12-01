@@ -1,8 +1,8 @@
 # Deployment
 
-SignalFlow already has a Render deployment documented in the project README. This
-guide records the portable container setup and the operational requirements for a new
-deployment.
+The project README records an earlier Render deployment; its current status has not
+been verified. This guide describes how to run the container with a managed database
+if needed. It does not create or require a public deployment.
 
 ## Render or another container platform
 
