@@ -1,13 +1,18 @@
 # SignalFlow
 
-> **Log ingestion → deduplication → incident signals.**  
-> A production-style polyglot pipeline that turns noisy logs into actionable alerts.
+SignalFlow collects application log messages and groups similar ones together. This
+helps someone see which problems are happening most often without reading every
+message separately.
+
+The current project stores logs and lists common groups. It does not yet send alerts
+or use machine learning. The code is available to explore and run locally; it is
+not presented as a public service.
 
 ---
 
-## What this vertical slice does (Phase 1)
+## What the current version does
 
-This minimal end-to-end baseline implements the core ingestion loop:
+For readers who want the technical details, each message goes through these steps:
 
 ```
 HTTP POST /api/v1/logs
@@ -32,8 +37,8 @@ HTTP POST /api/v1/logs
   (sum event_count per fingerprint over window, return ranked list)
 ```
 
-There is no ML in Phase 1 — regex normalization provides a deterministic,
-explainable baseline that Phase 2 will improve with semantic embeddings.
+The current version groups messages using simple text rules, not machine learning.
+The ideas in the future phases section are plans, not implemented features.
 
 ---
 
@@ -54,39 +59,15 @@ signalflow/
 
 ---
 
-## Cloud Deployment Evidence (Render)
+## Archived deployment note
 
-**Deployment date:** July 11, 2026  
-**Platform:** Render (Docker Web Service + Managed PostgreSQL)
+An earlier version was run on Render with a managed PostgreSQL database.
 
-### Live Service
-- Base URL: https://signalflow-ingest.onrender.com
-- Health endpoint: https://signalflow-ingest.onrender.com/actuator/health
+It was reported as working at the time, but the date and current availability have
+not been confirmed. No public service is maintained or needed to explore this project.
 
-### Verification Results
-- Service status in Render: **Live**
-- Application startup confirmed in logs (Spring Boot + embedded Tomcat)
-- Database connectivity confirmed in health check:
-  - `status: "UP"`
-  - `components.db.status: "UP"`
-- Flyway migration executed successfully on startup (`v1 - initial schema`)
-
-### Notes
-- Accessing `/` returns Spring Boot Whitelabel 404 because no root route is defined.
-- Operational verification should use `/actuator/health` and other actuator endpoints.
-
-### Deployment Architecture
-- Java/Spring Boot ingestion API containerized with Docker
-- Hosted on Render Web Service (Docker runtime)
-- Backed by Render Managed PostgreSQL
-- Environment-based runtime config (`PORT`, datasource env vars)
-
-### What this demonstrates
-- Cloud deployment of a production-style Java backend service
-- Managed database integration and runtime configuration via environment variables
-- Startup schema migrations with Flyway
-- Health/readiness observability through Actuator endpoints
-- Practical production troubleshooting (container pathing, env var mapping, DB host resolution)
+The archived version used Docker, PostgreSQL, and a database setup tool called
+Flyway. The current project can be run locally using the instructions below.
 
 ---
 
@@ -198,11 +179,13 @@ Requires Java 17 and Maven (or just Docker if you use the build image).
 
 ```bash
 cd ingest-java
-mvn test
+mvn -Dapi.version=1.44 test
 ```
 
 The integration test uses **Testcontainers** to spin up a real PostgreSQL instance,
-so Docker must be running.
+so Docker must be running. The Docker API version flag allows the currently pinned
+Testcontainers version to work with Docker Engine 29. CI runs the same tests and
+builds the ingestion image.
 
 ---
 
@@ -233,13 +216,15 @@ See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sq
 
 ---
 
-## Resume-ready highlights
+## Project highlights
 
-- Deployed a containerized **Spring Boot** ingestion service to **Render** using **Docker**, with environment-based configuration for production runtime.
-- Provisioned and integrated **managed PostgreSQL** in the cloud; configured datasource environment variables and validated live DB connectivity.
-- Implemented startup schema management with **Flyway migrations** and verified successful production migration execution.
-- Published production health observability via **Actuator** (`/actuator/health`), confirming application and database readiness.
-- Troubleshot and resolved deployment/runtime issues across container pathing, environment variable mapping, and database host resolution.
+- Built a **Java** service that saves application logs and groups similar messages.
+- Used **PostgreSQL** to store messages and **Flyway** to set up the database.
+- Added a health check for the service and its database.
+- Packaged the app with **Docker** and tested it with a database.
+
+An earlier cloud deployment was checked at the time, but its current status has not
+been verified. A public deployment is not needed to explore or run this project.
 
 ---
 
@@ -265,7 +250,6 @@ See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sq
 - `POST /api/v1/logs/batch` for efficient bulk ingestion
 ## Documentation
 
-- [Deployment Runbook](docs/deployment.md)
-- [Resume Project Notes](docs/resume.md)
+- [Deployment guide](DEPLOYMENT.md)
 - [Benchmark Guide](bench/README.md)
 

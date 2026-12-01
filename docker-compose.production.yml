@@ -1,0 +1,13 @@
+services:
+  ingest:
+    build:
+      context: ./ingest-java
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL to a managed JDBC PostgreSQL URL}"
+      DATABASE_USER: "${DATABASE_USER:?Set DATABASE_USER}"
+      DATABASE_PASSWORD: "${DATABASE_PASSWORD:?Set DATABASE_PASSWORD}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
