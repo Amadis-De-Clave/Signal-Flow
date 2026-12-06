@@ -81,23 +81,47 @@ public class LogEventRepository {
     }
 
     /**
-     * Returns up to 20 fingerprint groups with the highest event counts since {@code since}.
-     * Results are summed across all minute buckets in the window.
+     * Returns up to 20 groups within the half-open interval [since, until).
+     * Full minutes use aggregates; boundary minutes use raw events.
      */
-    public List<TopGroupsResponse.GroupEntry> topGroups(Instant since) {
+    public List<TopGroupsResponse.GroupEntry> topGroups(Instant since, Instant until) {
+        Instant firstFullMinute = since.truncatedTo(ChronoUnit.MINUTES);
+        if (!firstFullMinute.equals(since)) {
+            firstFullMinute = firstFullMinute.plus(1, ChronoUnit.MINUTES);
+        }
+        Instant endOfFullMinutes = until.truncatedTo(ChronoUnit.MINUTES);
         return jdbc.query("""
+                WITH bounds AS (
+                    SELECT CAST(? AS timestamptz) AS since,
+                           CAST(? AS timestamptz) AS until,
+                           CAST(? AS timestamptz) AS first_full_minute,
+                           CAST(? AS timestamptz) AS end_of_full_minutes
+                ), window_events AS (
+                    SELECT a.fingerprint, a.service, a.env, a.severity,
+                           a.normalized_message, a.sample_message, a.event_count
+                    FROM fingerprint_minute_agg a CROSS JOIN bounds b
+                    WHERE a.bucket_start >= b.first_full_minute
+                      AND a.bucket_start < b.end_of_full_minutes
+                    UNION ALL
+                    SELECT e.fingerprint, e.service, e.env, e.severity,
+                           e.normalized_message, e.message AS sample_message,
+                           1::bigint AS event_count
+                    FROM log_events e CROSS JOIN bounds b
+                    WHERE e.event_time >= b.since AND e.event_time < b.until
+                      AND (e.event_time < b.first_full_minute
+                           OR e.event_time >= b.end_of_full_minutes)
+                )
                 SELECT
                     fingerprint,
-                    MIN(service)          AS service,
-                    MIN(env)              AS env,
+                    service,
+                    env,
                     MIN(severity)         AS severity,
                     MIN(normalized_message) AS normalized_message,
                     MIN(sample_message)   AS sample_message,
                     SUM(event_count)      AS total_count
-                FROM fingerprint_minute_agg
-                WHERE bucket_start >= ?
-                GROUP BY fingerprint
-                ORDER BY total_count DESC
+                FROM window_events
+                GROUP BY fingerprint, service, env
+                ORDER BY total_count DESC, service, env, fingerprint
                 LIMIT 20
                 """,
                 (rs, rowNum) -> new TopGroupsResponse.GroupEntry(
@@ -108,6 +132,7 @@ public class LogEventRepository {
                         rs.getString("normalized_message"),
                         rs.getString("sample_message"),
                         rs.getLong("total_count")),
-                Timestamp.from(since));
+                Timestamp.from(since), Timestamp.from(until),
+                Timestamp.from(firstFullMinute), Timestamp.from(endOfFullMinutes));
     }
 }

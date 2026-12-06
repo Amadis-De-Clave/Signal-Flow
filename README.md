@@ -34,7 +34,7 @@ HTTP POST /api/v1/logs
       │
       ▼
   GET /api/v1/groups/top?window=15m
-  (sum event_count per fingerprint over window, return ranked list)
+  (rank fingerprints separately by service and environment over the window)
 ```
 
 The current version groups messages using simple text rules, not machine learning.
@@ -111,7 +111,7 @@ Expected response:
 ```json
 {
   "fingerprint": "3a7f...c9b1",
-  "normalizedMessage": "nullpointerexception processing order <NUM> for user <NUM> traceid=<UUID>"
+  "normalizedMessage": "nullpointerexception processing order <NUM> for user <NUM>"
 }
 ```
 
@@ -121,7 +121,12 @@ Expected response:
 curl -s "http://localhost:8080/api/v1/groups/top?window=15m" | jq .
 ```
 
-Supported windows: `15m`, `1h`, `24h`.
+Supported windows: `15m`, `1h`, `24h`. Counts use event timestamps in the
+half-open interval from now minus the window up to (but excluding) now. Each
+service/environment/fingerprint combination is reported separately. Complete
+minutes use aggregates; partial boundary minutes use raw events. The same
+fingerprint can appear in more than one environment, so identify a result by
+its service, environment, and fingerprint together.
 
 Expected response:
 
@@ -187,6 +192,22 @@ so Docker must be running. The Docker API version flag allows the currently pinn
 Testcontainers version to work with Docker Engine 29. CI runs the same tests and
 builds the ingestion image.
 
+### Grouping evaluation
+
+Run the small hand-labeled pairwise baseline with:
+
+```bash
+mvn -Dtest=GroupingEvaluationTest test
+```
+
+The test prints mismatched pairs, true/false positives, false negatives, precision
+and recall. It deliberately does not enforce a score: the examples are illustrative,
+not a representative dataset. For these labels, a timeout's duration is treated as
+variable context while different HTTP status codes represent different issues.
+The existing rules do not always agree. Expand and review the labels using realistic,
+non-sensitive logs before using the results to tune normalization or make claims
+about grouping quality. Fingerprints and existing stored events are unchanged.
+
 ---
 
 ## DB schema
@@ -198,7 +219,7 @@ Indexed on `event_time`, `fingerprint`, and `(service, env, event_time)`.
 ### `fingerprint_minute_agg`
 Pre-aggregated counts per fingerprint per minute bucket.  
 Updated atomically via `INSERT … ON CONFLICT DO UPDATE`.  
-Powers the `/groups/top` endpoint without scanning raw events.
+Powers complete-minute `/groups/top` counts; boundary minutes use raw events.
 
 See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sql) for the full DDL.
 
@@ -237,8 +258,8 @@ been verified. A public deployment is not needed to explore or run this project.
 - `semantic_group_id` stored alongside each fingerprint
 
 ### Phase 3 — Evaluation + benchmarks
-- Labeled dataset: hand-labeled "same issue / different issue" pairs
-- Pairwise precision/recall/F1: fingerprint-only vs ML-assisted grouping
+- Expand the illustrative hand-labeled pairs into a representative dataset
+- Compare pairwise precision/recall/F1: fingerprint-only vs ML-assisted grouping
 - Load generator (`tools/loadgen/`) measuring ingestion throughput and latency
 - Results and methodology published in README
 

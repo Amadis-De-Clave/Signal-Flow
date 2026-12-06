@@ -177,8 +177,9 @@ public class LogIngestionService {
                 "bucket_mode", bucketMode);
         return queryTimer.record(() -> {
             Duration duration = parseWindow(window);
-            Instant since = Instant.now().minus(duration);
-            List<TopGroupsResponse.GroupEntry> groups = repository.topGroups(since);
+            Instant until = Instant.now();
+            Instant since = until.minus(duration);
+            List<TopGroupsResponse.GroupEntry> groups = repository.topGroups(since, until);
             return new TopGroupsResponse(window, groups);
         });
     }
