@@ -1,6 +1,7 @@
 package dev.signalflow.ingest.service;
 
 import dev.signalflow.ingest.dto.IngestResponse;
+import dev.signalflow.ingest.dto.GroupEventsResponse;
 import dev.signalflow.ingest.dto.LogRequest;
 import dev.signalflow.ingest.dto.TopGroupsResponse;
 import dev.signalflow.ingest.exception.DatabaseException;
@@ -18,6 +19,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 
 /**
@@ -182,6 +184,70 @@ public class LogIngestionService {
             List<TopGroupsResponse.GroupEntry> groups = repository.topGroups(since, until);
             return new TopGroupsResponse(window, groups);
         });
+    }
+
+    public GroupEventsResponse groupEvents(String fingerprint, String service, String env,
+                                           String fromValue, String untilValue, String limitValue,
+                                           String beforeTimeValue, String beforeIdValue) {
+        if (fingerprint == null || !fingerprint.matches("[0-9a-f]{64}")) {
+            throw new ValidationException("fingerprint must be 64 lowercase hexadecimal characters.");
+        }
+        requireText(service, "service");
+        requireText(env, "env");
+        Instant from = parseInstant(fromValue, "from");
+        Instant until = parseInstant(untilValue, "until");
+        if (!from.isBefore(until)) {
+            throw new ValidationException("from must be earlier than until.");
+        }
+        int limit;
+        try {
+            limit = limitValue == null ? 50 : Integer.parseInt(limitValue);
+        } catch (NumberFormatException e) {
+            throw new ValidationException("limit must be an integer between 1 and 100.");
+        }
+        if (limit < 1 || limit > 100) {
+            throw new ValidationException("limit must be an integer between 1 and 100.");
+        }
+        if ((beforeTimeValue == null) != (beforeIdValue == null)) {
+            throw new ValidationException("beforeTime and beforeId must be supplied together.");
+        }
+        Instant beforeTime = null;
+        Long beforeId = null;
+        if (beforeTimeValue != null) {
+            beforeTime = parseInstant(beforeTimeValue, "beforeTime");
+            try {
+                beforeId = Long.parseLong(beforeIdValue);
+            } catch (NumberFormatException e) {
+                throw new ValidationException("beforeId must be a positive integer.");
+            }
+            if (beforeId <= 0 || beforeTime.isBefore(from) || !beforeTime.isBefore(until)) {
+                throw new ValidationException("Cursor must contain a positive id and a timestamp in the requested range.");
+            }
+        }
+        List<GroupEventsResponse.Event> events;
+        try {
+            events = repository.groupEvents(fingerprint, service, env, from, until, beforeTime, beforeId, limit + 1);
+        } catch (DataAccessException e) {
+            throw new DatabaseException("Database query failed", e);
+        }
+        GroupEventsResponse.Cursor nextCursor = null;
+        if (events.size() > limit) {
+            events = List.copyOf(events.subList(0, limit));
+            GroupEventsResponse.Event last = events.get(events.size() - 1);
+            nextCursor = new GroupEventsResponse.Cursor(last.timestamp(), last.id());
+        }
+        return new GroupEventsResponse(fingerprint, service, env, from, until, events, nextCursor);
+    }
+
+    private Instant parseInstant(String value, String field) {
+        if (value == null || value.isBlank()) {
+            throw new ValidationException(field + " is required and must be an ISO-8601 timestamp.");
+        }
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeParseException e) {
+            throw new ValidationException(field + " must be an ISO-8601 timestamp.");
+        }
     }
 
     private Duration parseWindow(String window) {
