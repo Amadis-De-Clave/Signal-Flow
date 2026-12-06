@@ -1,5 +1,9 @@
 package dev.signalflow.ingest;
 
+import dev.signalflow.ingest.dto.LogRequest;
+import dev.signalflow.ingest.dto.TopGroupsResponse;
+import dev.signalflow.ingest.repository.LogEventRepository;
+import dev.signalflow.ingest.service.LogIngestionService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -13,7 +17,10 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.time.Instant;
+import java.util.List;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.groups.Tuple.tuple;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -35,6 +42,12 @@ class LogIngestionIntegrationTest {
 
     @Autowired
     MockMvc mockMvc;
+
+    @Autowired
+    LogIngestionService ingestionService;
+
+    @Autowired
+    LogEventRepository repository;
 
     @Test
     void ingestSingleLogReturnsFingerprint() throws Exception {
@@ -108,6 +121,65 @@ class LogIngestionIntegrationTest {
         mockMvc.perform(get("/api/v1/groups/top?window=bad"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").isNotEmpty());
+    }
+
+    @Test
+    void topGroupsSeparatesEnvironmentsAndUsesExactWindowBoundaries() {
+        String service = "boundary-test";
+        ingestAt(service, "prod", "2020-01-01T12:00:29Z");
+        ingestAt(service, "prod", "2020-01-01T12:00:30Z");
+        ingestAt(service, "prod", "2020-01-01T12:01:10Z");
+        ingestAt(service, "prod", "2020-01-01T12:02:29Z");
+        ingestAt(service, "prod", "2020-01-01T12:02:30Z");
+        ingestAt(service, "prod", "2020-01-01T12:03:00Z");
+        ingestAt(service, "staging", "2020-01-01T12:01:20Z");
+
+        List<TopGroupsResponse.GroupEntry> groups = repository.topGroups(
+                Instant.parse("2020-01-01T12:00:30Z"),
+                Instant.parse("2020-01-01T12:02:30Z"));
+
+        assertThat(groups).filteredOn(g -> g.service().equals(service))
+                .extracting(TopGroupsResponse.GroupEntry::env, TopGroupsResponse.GroupEntry::count)
+                .containsExactlyInAnyOrder(
+                        tuple("prod", 3L),
+                        tuple("staging", 1L));
+    }
+
+    @Test
+    void topGroupsIncludesStartAndExcludesEndAtMinuteBoundaries() {
+        String service = "aligned-minute-test";
+        ingestAt(service, "prod", "2020-01-03T11:59:59Z");
+        ingestAt(service, "prod", "2020-01-03T12:00:00Z");
+        ingestAt(service, "prod", "2020-01-03T12:00:59Z");
+        ingestAt(service, "prod", "2020-01-03T12:01:00Z");
+
+        List<TopGroupsResponse.GroupEntry> groups = repository.topGroups(
+                Instant.parse("2020-01-03T12:00:00Z"),
+                Instant.parse("2020-01-03T12:01:00Z"));
+
+        assertThat(groups).filteredOn(g -> g.service().equals(service))
+                .singleElement().extracting(TopGroupsResponse.GroupEntry::count).isEqualTo(2L);
+    }
+
+    @Test
+    void topGroupsHandlesWindowWithinOneMinuteWithoutDoubleCounting() {
+        String service = "same-minute-test";
+        ingestAt(service, "prod", "2020-01-02T12:00:10Z");
+        ingestAt(service, "prod", "2020-01-02T12:00:20Z");
+        ingestAt(service, "prod", "2020-01-02T12:00:30Z");
+        ingestAt(service, "prod", "2020-01-02T12:00:40Z");
+
+        List<TopGroupsResponse.GroupEntry> groups = repository.topGroups(
+                Instant.parse("2020-01-02T12:00:20Z"),
+                Instant.parse("2020-01-02T12:00:40Z"));
+
+        assertThat(groups).filteredOn(g -> g.service().equals(service))
+                .singleElement().extracting(TopGroupsResponse.GroupEntry::count).isEqualTo(2L);
+    }
+
+    private void ingestAt(String service, String env, String timestamp) {
+        ingestionService.ingest(new LogRequest(Instant.parse(timestamp), service, env, "ERROR",
+                "Order 42 failed", null, null));
     }
 
     // --- helpers ---
