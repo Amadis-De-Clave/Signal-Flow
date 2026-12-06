@@ -1,7 +1,7 @@
 # SignalFlow Benchmark Guide
 
-Local benchmarking baseline for the SignalFlow log-ingestion service.  
-All steps run deterministically under 20 minutes on a developer laptop.
+Local benchmarking tools for the SignalFlow log-ingestion service. Results
+depend on the machine, dataset, and database state; no performance is implied.
 
 ---
 
@@ -13,13 +13,13 @@ All steps run deterministically under 20 minutes on a developer laptop.
 | Python 3 | ≥ 3.10 | stdlib only — no pip installs needed |
 | k6 | ≥ 0.46 | https://k6.io/docs/get-started/installation/ |
 | curl | any | usually pre-installed |
-| bc | any | usually pre-installed |
 
 ---
 
 ## Run Order Checklist
 
-Execute these steps in order. Estimated wall-clock time: **< 10 minutes**.
+Use an isolated local database, not one containing important or unrelated data.
+The benchmark inserts events and does not remove them.
 
 - [ ] **1. Start the stack**
   ```bash
@@ -28,36 +28,46 @@ Execute these steps in order. Estimated wall-clock time: **< 10 minutes**.
   Wait for the health check to pass:
   ```bash
   curl http://localhost:8080/actuator/health
-  # → {"status":"UP","components":{"db":{"status":"UP"},...}}
+  # → {"status":"UP"}
   ```
 
 - [ ] **2. Run the full benchmark suite (automated)**
   ```bash
   bash bench/run_bench.sh
   ```
-  This script executes steps 3–6 automatically and prints a results summary.
+  The script generates a seeded dataset with recent timestamps, ingests it,
+  runs the ingestion and query workloads, and prints a summary. It fails if
+  warm-up fails or if the ranked queries do not return a `bench` group.
 
   **Or run each step individually:**
 
 - [ ] **3. Generate deterministic test data**
   ```bash
+  mkdir -p bench/data
   python3 bench/gen_logs.py \
     --count 10000 \
     --seed 42 \
     --dup-ratio 0.3 \
+    --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --out bench/data/logs.ndjson
   ```
-  Produces 10 000 log events, 30 % duplicates, seeded for reproducibility.
+  The seed and end time determine the dataset. `dup-ratio` controls the probability of
+  copying an event, not the measured grouping accuracy.
+
+  Load the generated events before testing queries; the automated script does
+  this for you. Create `bench/results` before running k6 individually.
 
 - [ ] **4. Ingestion throughput benchmark**
   ```bash
   k6 run \
     -e BASE_URL=http://localhost:8080 \
+    -e DATA_FILE="$PWD/bench/data/logs.ndjson" \
     -e VUS=10 \
     -e DURATION=60s \
     bench/k6/ingest_test.js
   ```
-  Record: **`http_req_duration p(95)`** and **`http_reqs/s`**.
+  Record request latency, request rate, and failures together. k6 uses the
+  generated message pool and assigns current event timestamps.
 
 - [ ] **5. Ranked incident query p95 latency benchmark**
   ```bash
@@ -69,20 +79,22 @@ Execute these steps in order. Estimated wall-clock time: **< 10 minutes**.
   ```
   Record: **`http_req_duration p(95)`** for `GET /api/v1/groups/top`.
 
-- [ ] **6. Dedup effectiveness from Prometheus**
+- [ ] **6. Fingerprint counters from Prometheus**
   ```bash
   curl -s http://localhost:8080/actuator/prometheus \
     | grep -E 'signalflow_(dedup|ingest)_'
   ```
-  Compute: `dedup_hits / dedup_total × 100%`.
+  These are cumulative process counters, not a measure of grouping correctness
+  or exact unique-event counts. Retries and concurrent requests can affect them.
 
 - [ ] **7. Minute-bucket aggregation latency check**
   ```bash
   curl -s http://localhost:8080/actuator/prometheus \
     | grep signalflow_query_latency
   ```
-  The `bucket_mode="unbucketed"` tag labels query latency against the
-  pre-aggregated `fingerprint_minute_agg` table.
+  The `bucket_mode="unbucketed"` tag labels the query timer. The query combines
+  complete-minute aggregates with raw events in boundary minutes. A p95 cannot
+  be inferred from timer count and sum alone.
 
 ---
 
@@ -147,27 +159,8 @@ Copy this table into your notes after each benchmark run:
 | Log ingestion throughput | _____ events/sec | k6 `http_reqs/s`, 10 VUs, 60 s |
 | Ingestion p95 latency | _____ ms | k6 `http_req_duration p(95)` |
 | Ranked query p95 latency | _____ ms | k6 `http_req_duration p(95)` |
-| Dedup effectiveness | _____%  | `dedup_hits / dedup_total × 100` |
-| Minute-bucket query p95 | _____ ms | Prometheus `signalflow_query_latency` |
-| Dataset size | 10 000 events | seed=42, dup_ratio=0.30 |
+| Workload | _____ | dataset size, seed, duplicate probability, end time, VUs and duration |
 | Stack | Spring Boot 3.3 + PostgreSQL 17 | local Docker |
-
----
-
-## Which Numbers to Record for Resume Bullets
-
-| Resume bullet placeholder | Where to find the number |
-|---------------------------|--------------------------|
-| "ingested **X** events/sec" | k6 `http_reqs/s` from ingest run |
-| "p95 ingestion latency **X ms**" | k6 `http_req_duration p(95)` from ingest run |
-| "ranked incident query p95 **X ms**" | k6 `http_req_duration p(95)` from query run |
-| "SHA-256 fingerprinting deduped **X%** of events" | `dedup_hits / dedup_total × 100` from Prometheus |
-| "minute-bucket aggregation delivered **X ms** p95 query latency" | Prometheus `signalflow_query_latency_seconds` histogram |
-
-### Example bullet (fill in your actual numbers):
-> "Built ingestion pipeline sustaining **~100 events/sec** at **< 150 ms p95** latency;  
-> SHA-256 fingerprinting deduplicated **~30%** of events; minute-bucket aggregation  
-> cut ranked incident query p95 to **< 40 ms** on a local PostgreSQL instance."
 
 ---
 
@@ -177,8 +170,11 @@ Copy this table into your notes after each benchmark run:
 > Numbers above are illustrative examples only. Actual values depend on hardware,
 > JVM warm-up state, Docker resource limits, and dataset size.  
 > Record your machine spec (CPU cores, RAM, SSD/HDD) and the date alongside results.
-> All runs use seed=42 for reproducibility — re-running with the same seed produces
-> the same dataset and comparable numbers on the same machine.
+> A fixed seed and end time reproduce generated input. The automated script uses
+> the current time, and k6 assigns current timestamps to its ingestion requests.
+> Existing data, concurrent workload, and repeated runs also affect results.
+> The query check requires at least one `bench` group in the top 20; it does not
+> prove the database has a particular size or distribution.
 
 ---
 
@@ -188,6 +184,5 @@ Copy this table into your notes after each benchmark run:
 |---------|-----|
 | `curl: health check failed` | Run `docker compose up --build` and wait ~10 s |
 | `k6: command not found` | Install k6: https://k6.io/docs/get-started/installation/ |
-| `bc: command not found` | Install bc: `apt install bc` / `brew install bc` |
 | Prometheus metrics missing | Ensure `management.endpoints.web.exposure.include` includes `prometheus` in `application.yml` |
 | High error rate in k6 | Reduce VUs or check service logs: `docker compose logs ingest` |

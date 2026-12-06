@@ -147,6 +147,31 @@ Expected response:
 }
 ```
 
+### Investigate a group
+
+Use the fingerprint, service, and environment from the ranking response. Supply an
+absolute time range; `from` is inclusive and `until` is exclusive:
+
+```bash
+curl -sG "http://localhost:8080/api/v1/groups/$FINGERPRINT/events" \
+  --data-urlencode "service=checkout" \
+  --data-urlencode "env=prod" \
+  --data-urlencode "from=2026-05-29T11:00:00Z" \
+  --data-urlencode "until=2026-05-29T13:00:00Z" \
+  --data-urlencode "limit=50" | jq .
+```
+
+The response contains raw messages, event timestamps, severity, trace IDs, and
+request IDs. Results are ordered by event time and then ID, newest first. The
+limit defaults to 50 and may be 1–100. If `nextCursor` is not null, request the
+next page with the same fingerprint, service, environment, and time range, plus
+`beforeTime=<nextCursor.timestamp>` and `beforeId=<nextCursor.id>`. An unknown
+group or empty range returns an empty list. Pagination is not a database snapshot:
+events inserted between requests can affect what later pages contain.
+
+Raw messages and IDs may contain sensitive data. This endpoint, like the rest of
+the API, has no authentication and must not be exposed to untrusted clients.
+
 ### Validation error example
 
 ```bash
@@ -222,6 +247,12 @@ Updated atomically via `INSERT … ON CONFLICT DO UPDATE`.
 Powers complete-minute `/groups/top` counts; boundary minutes use raw events.
 
 See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sql) for the full DDL.
+
+The raw event and its aggregate update commit in one transaction. Each accepted
+request inserts a new event: there is no idempotency key, so retrying after an
+uncertain response can create duplicates. The integration tests exercise rollback
+and concurrent updates against PostgreSQL; they do not prove fault tolerance
+under every failure mode.
 
 ---
 

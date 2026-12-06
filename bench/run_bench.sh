@@ -21,6 +21,7 @@ DUP_RATIO="${DUP_RATIO:-0.3}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RESULTS_DIR="${SCRIPT_DIR}/results"
 DATA_FILE="${SCRIPT_DIR}/data/logs.ndjson"
+cd "${SCRIPT_DIR}/.."
 
 # ── argument parsing ──────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -66,6 +67,7 @@ python3 "${SCRIPT_DIR}/gen_logs.py" \
   --count "${COUNT}" \
   --seed  "${SEED}" \
   --dup-ratio "${DUP_RATIO}" \
+  --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --out "${DATA_FILE}"
 echo "  ✓ Dataset written to ${DATA_FILE}"
 echo ""
@@ -76,10 +78,10 @@ WARM_START=$(date +%s)
 SUCCESS=0
 FAIL=0
 while IFS= read -r line; do
-  HTTP_CODE=$(curl -sf -o /dev/null -w "%{http_code}" \
+  HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
     -X POST "${BASE_URL}/api/v1/logs" \
     -H "Content-Type: application/json" \
-    -d "${line}" || echo "000")
+    -d "${line}") || HTTP_CODE="000"
   if [[ "${HTTP_CODE}" == "200" ]]; then
     ((SUCCESS++)) || true
   else
@@ -89,12 +91,17 @@ done < "${DATA_FILE}"
 WARM_END=$(date +%s)
 WARM_DUR=$((WARM_END - WARM_START))
 echo "  ✓ Warm-up done in ${WARM_DUR}s  (success=${SUCCESS}  fail=${FAIL})"
+if (( FAIL > 0 || SUCCESS == 0 )); then
+  echo "Warm-up failed; aborting benchmarks."
+  exit 1
+fi
 echo ""
 
 # ── Step 3: ingestion throughput benchmark (k6) ───────────────────────────────
 echo "▶ [3/5] Ingestion throughput benchmark (k6 — 10 VUs, 60 s)…"
 k6 run \
   --env BASE_URL="${BASE_URL}" \
+  --env DATA_FILE="${DATA_FILE}" \
   --env VUS=10 \
   --env DURATION=60s \
   "${SCRIPT_DIR}/k6/ingest_test.js" \
@@ -111,9 +118,12 @@ k6 run \
   2>&1 | tee "${RESULTS_DIR}/query-run.log"
 echo ""
 
-# ── Step 5: dedup effectiveness from Prometheus metrics ──────────────────────
-echo "▶ [5/5] Collecting dedup effectiveness metrics from Prometheus endpoint…"
-PROM=$(curl -sf "${BASE_URL}/actuator/prometheus" 2>/dev/null || echo "")
+# ── Step 5: fingerprint counters ─────────────────────────────────────────────
+echo "▶ [5/5] Collecting fingerprint counters from Prometheus endpoint…"
+PROM=$(curl -sf "${BASE_URL}/actuator/prometheus") || {
+  echo "Could not read Prometheus metrics."
+  exit 1
+}
 
 DEDUP_TOTAL=$(echo "${PROM}" | grep -E '^signalflow_dedup_total_total ' | awk '{print $2}' || echo "N/A")
 DEDUP_HITS=$(echo "${PROM}" | grep -E '^signalflow_dedup_hits_total '  | awk '{print $2}' || echo "N/A")
@@ -122,14 +132,15 @@ echo ""
 echo "══════════════════════════════════════════════════════"
 echo "  RESULTS SUMMARY"
 echo "══════════════════════════════════════════════════════"
-echo "  Warm-up throughput  : $(echo "scale=1; ${COUNT} / ${WARM_DUR}" | bc) events/sec (sequential)"
+if (( WARM_DUR > 0 )); then
+  echo "  Warm-up throughput  : $(awk "BEGIN {printf \"%.1f\", ${SUCCESS} / ${WARM_DUR}}") events/sec (sequential)"
+else
+  echo "  Warm-up throughput  : unavailable (duration below one second)"
+fi
 echo "  Dedup total         : ${DEDUP_TOTAL}"
 echo "  Dedup hits          : ${DEDUP_HITS}"
-if [[ "${DEDUP_TOTAL}" != "N/A" && "${DEDUP_TOTAL}" != "0" ]]; then
-  EFFECTIVENESS=$(echo "scale=1; ${DEDUP_HITS} * 100 / ${DEDUP_TOTAL}" | bc)
-  echo "  Dedup effectiveness : ${EFFECTIVENESS}%"
-fi
+echo "  Counters are cumulative and do not measure grouping accuracy."
 echo ""
 echo "  See bench/results/ for full k6 JSON output."
-echo "  See bench/README.md for how to record these numbers as resume bullets."
+echo "  See bench/README.md for measurement limitations."
 echo "══════════════════════════════════════════════════════"

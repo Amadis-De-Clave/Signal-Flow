@@ -1,4 +1,6 @@
 target/
+bench/data/
+bench/results/
 .env
 .env.*
 !.env.example

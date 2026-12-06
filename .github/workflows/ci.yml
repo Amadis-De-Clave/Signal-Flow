@@ -21,5 +21,7 @@ jobs:
       - name: Run unit and PostgreSQL integration tests
         working-directory: ingest-java
         run: mvn -B -Dapi.version=1.44 test
+      - name: Check benchmark generator
+        run: python3 -m unittest discover -s bench
       - name: Build container
         run: docker build -t signalflow-ingest:ci ingest-java

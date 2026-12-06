@@ -28,9 +28,11 @@ const WINDOWS = ["15m", "1h", "24h"];
 export const options = {
   vus:      VUS,
   duration: DURATION,
+  summaryTrendStats: ["avg", "min", "med", "max", "p(50)", "p(95)", "p(99)"],
   thresholds: {
     http_req_duration: ["p(95)<500"],   // 500 ms soft threshold
     http_req_failed:   ["rate<0.01"],
+    checks:            ["rate==1"],
   },
 };
 
@@ -43,10 +45,15 @@ export default function () {
 
   const res = http.get(url, { headers });
 
-  const ok = check(res, {
+  check(res, {
     "status 200":   (r) => r.status === 200,
     "has window":   (r) => { try { return JSON.parse(r.body).window === window; } catch { return false; } },
-    "has groups":   (r) => { try { return Array.isArray(JSON.parse(r.body).groups); } catch { return false; } },
+    "has benchmark groups": (r) => {
+      try {
+        const groups = JSON.parse(r.body).groups;
+        return Array.isArray(groups) && groups.some((group) => group.env === "bench" && group.count > 0);
+      } catch { return false; }
+    },
   });
 
   queryDur.add(res.timings.duration);

@@ -1,8 +1,10 @@
 package dev.signalflow.ingest.controller;
 
 import dev.signalflow.ingest.dto.TopGroupsResponse;
+import dev.signalflow.ingest.dto.GroupEventsResponse;
 import dev.signalflow.ingest.service.LogIngestionService;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -29,5 +31,18 @@ public class GroupController {
     public TopGroupsResponse topGroups(
             @RequestParam(name = "window", defaultValue = "15m") String window) {
         return service.topGroups(window);
+    }
+
+    @GetMapping("/groups/{fingerprint}/events")
+    public GroupEventsResponse groupEvents(
+            @PathVariable String fingerprint,
+            @RequestParam(required = false) String service,
+            @RequestParam(required = false) String env,
+            @RequestParam(required = false) String from,
+            @RequestParam(required = false) String until,
+            @RequestParam(required = false) String limit,
+            @RequestParam(required = false) String beforeTime,
+            @RequestParam(required = false) String beforeId) {
+        return this.service.groupEvents(fingerprint, service, env, from, until, limit, beforeTime, beforeId);
     }
 }

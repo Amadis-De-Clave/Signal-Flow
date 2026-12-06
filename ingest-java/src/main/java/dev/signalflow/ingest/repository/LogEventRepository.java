@@ -1,6 +1,7 @@
 package dev.signalflow.ingest.repository;
 
 import dev.signalflow.ingest.dto.LogRequest;
+import dev.signalflow.ingest.dto.GroupEventsResponse;
 import dev.signalflow.ingest.dto.TopGroupsResponse;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -8,6 +9,7 @@ import org.springframework.stereotype.Repository;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 
 @Repository
@@ -78,6 +80,33 @@ public class LogEventRepository {
                 ts,
                 ts,
                 request.message());
+    }
+
+    public List<GroupEventsResponse.Event> groupEvents(
+            String fingerprint, String service, String env, Instant from, Instant until,
+            Instant beforeTime, Long beforeId, int limit) {
+        String sql = """
+                SELECT id, event_time, severity, message, trace_id, request_id
+                FROM log_events
+                WHERE fingerprint = ? AND service = ? AND env = ?
+                  AND event_time >= ? AND event_time < ?
+                """;
+        List<Object> parameters = new ArrayList<>(List.of(
+                fingerprint, service, env, Timestamp.from(from), Timestamp.from(until)));
+        if (beforeTime != null) {
+            sql += " AND (event_time, id) < (?, ?)";
+            parameters.add(Timestamp.from(beforeTime));
+            parameters.add(beforeId);
+        }
+        sql += " ORDER BY event_time DESC, id DESC LIMIT ?";
+        parameters.add(limit);
+        return jdbc.query(sql, (rs, rowNum) -> new GroupEventsResponse.Event(
+                rs.getLong("id"),
+                rs.getTimestamp("event_time").toInstant(),
+                rs.getString("severity"),
+                rs.getString("message"),
+                rs.getString("trace_id"),
+                rs.getString("request_id")), parameters.toArray());
     }
 
     /**
