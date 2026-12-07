@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -33,11 +34,13 @@ public class LogController {
      * observe which de-duplication group the event was assigned to.
      */
     @PostMapping("/logs")
-    public ResponseEntity<IngestResponse> ingestLog(@Valid @RequestBody LogRequest request) {
+    public ResponseEntity<IngestResponse> ingestLog(
+            @Valid @RequestBody LogRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         log.info("Ingest request received service={} env={} severity={} requestId={}",
                 request.service(), request.env(), request.severity(), request.requestId());
         long start = System.nanoTime();
-        IngestResponse result = service.ingest(request);
+        IngestResponse result = service.ingest(request, idempotencyKey);
         log.info("Ingest request completed fingerprint={} durationMs={}",
                 result.fingerprint(), (System.nanoTime() - start) / 1_000_000);
         return ResponseEntity.ok(result);

@@ -115,6 +115,22 @@ Expected response:
 }
 ```
 
+For retry-safe ingestion, optionally send `Idempotency-Key` with a unique value
+for each event. Use 1–128 ASCII letters, digits, or `._~-`. A repeat with the
+same key and parsed request fields returns the original response without adding
+another event or incrementing its aggregate. Reusing the key with different
+fields returns HTTP 409 (`IDEMPOTENCY_CONFLICT`). All fields, including optional
+trace and request IDs, must match; equivalent timestamp representations refer
+to the same instant.
+
+Keys are global to this database, not scoped to a service or client. Generate
+unique keys and do not place secrets in them. Key records are stored indefinitely
+and consume database space; no retention or expiry job is implemented. The
+guarantee applies while the key record and database state are retained. Without
+the header, every accepted request creates an event, including retries. The
+`signalflow.ingest.events` counter counts successful requests, including replays,
+not necessarily newly stored events.
+
 ### Query top groups (last 15 minutes)
 
 ```bash
@@ -225,13 +241,15 @@ Run the small hand-labeled pairwise baseline with:
 mvn -Dtest=GroupingEvaluationTest test
 ```
 
-The test prints mismatched pairs, true/false positives, false negatives, precision
-and recall. It deliberately does not enforce a score: the examples are illustrative,
-not a representative dataset. For these labels, a timeout's duration is treated as
-variable context while different HTTP status codes represent different issues.
-The existing rules do not always agree. Expand and review the labels using realistic,
-non-sensitive logs before using the results to tune normalization or make claims
-about grouping quality. Fingerprints and existing stored events are unchanged.
+The test compares the existing rules with an experimental test-only preprocessing
+rule that preserves some HTTP codes and normalizes durations. It prints mismatched
+pairs, true/false positives, false negatives, precision, recall and F1. The labels
+illustrate tradeoffs: a duration may be incidental in one message and meaningful in
+another, and the candidate misses some HTTP code formats. Scores are not quality
+targets: the small hand-written examples are not representative and were chosen
+with these rules in mind. Review realistic, non-sensitive examples before deciding
+on changes. The experimental rule is not used by ingestion; fingerprints and
+existing stored events remain unchanged.
 
 ---
 
@@ -248,11 +266,9 @@ Powers complete-minute `/groups/top` counts; boundary minutes use raw events.
 
 See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sql) for the full DDL.
 
-The raw event and its aggregate update commit in one transaction. Each accepted
-request inserts a new event: there is no idempotency key, so retrying after an
-uncertain response can create duplicates. The integration tests exercise rollback
-and concurrent updates against PostgreSQL; they do not prove fault tolerance
-under every failure mode.
+The raw event, its aggregate update, and any idempotency key commit in one
+transaction. Integration tests exercise rollback and concurrent updates against
+PostgreSQL; they do not prove fault tolerance under every failure mode.
 
 ---
 

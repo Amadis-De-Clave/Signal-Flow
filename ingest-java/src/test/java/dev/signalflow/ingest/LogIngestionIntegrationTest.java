@@ -3,11 +3,14 @@ package dev.signalflow.ingest;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.signalflow.ingest.dto.LogRequest;
+import dev.signalflow.ingest.dto.IngestResponse;
 import dev.signalflow.ingest.dto.TopGroupsResponse;
 import dev.signalflow.ingest.exception.DatabaseException;
+import dev.signalflow.ingest.exception.IdempotencyConflictException;
 import dev.signalflow.ingest.repository.LogEventRepository;
 import dev.signalflow.ingest.service.LogIngestionService;
 import org.junit.jupiter.api.Test;
+import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -24,8 +27,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -77,6 +82,155 @@ class LogIngestionIntegrationTest {
                 .andExpect(jsonPath("$.fingerprint").isNotEmpty())
                 .andExpect(jsonPath("$.normalizedMessage").value(
                         "nullpointerexception processing order <NUM>"));
+    }
+
+    @Test
+    void idempotencyKeyReplaysOriginalResponseAndRejectsDifferentPayload() throws Exception {
+        String body = """
+                {"timestamp":"2023-01-01T00:00:00Z","service":"idempotency-http","env":"prod",
+                 "severity":"ERROR","message":"Order 12 failed","traceId":"trace-a"}
+                """;
+        String first = mockMvc.perform(post("/api/v1/logs")
+                        .header("Idempotency-Key", "http-replay-1")
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String second = mockMvc.perform(post("/api/v1/logs")
+                        .header("Idempotency-Key", "http-replay-1")
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(objectMapper.readTree(second)).isEqualTo(objectMapper.readTree(first));
+
+        mockMvc.perform(post("/api/v1/logs").header("Idempotency-Key", "http-replay-1")
+                        .contentType(MediaType.APPLICATION_JSON).content(body.replace("trace-a", "trace-b")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_CONFLICT"));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM log_events WHERE service = 'idempotency-http'",
+                Long.class)).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT sum(event_count) FROM fingerprint_minute_agg WHERE service = 'idempotency-http'",
+                Long.class)).isEqualTo(1L);
+    }
+
+    @Test
+    void idempotencyKeyValidationRejectsInvalidValues() throws Exception {
+        String body = logJson("key-validation", "prod", "ERROR", "failed");
+        for (String key : List.of("", "with spaces", "x".repeat(129))) {
+            mockMvc.perform(post("/api/v1/logs").header("Idempotency-Key", key)
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest());
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM log_events WHERE service = 'key-validation'",
+                Long.class)).isZero();
+    }
+
+    @Test
+    void concurrentRequestsWithSameKeyCommitOnce() throws Exception {
+        LogRequest request = new LogRequest(Instant.parse("2023-01-02T00:00:00Z"),
+                "idempotency-concurrent", "prod", "ERROR", "Order 42 failed", null, null);
+        int count = 8;
+        ExecutorService executor = Executors.newFixedThreadPool(count);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<IngestResponse>> results = new ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                results.add(executor.submit(() -> {
+                    start.await();
+                    return ingestionService.ingest(request, "concurrent-key");
+                }));
+            }
+            start.countDown();
+            IngestResponse first = results.get(0).get();
+            for (Future<IngestResponse> result : results) {
+                assertThat(result.get()).isEqualTo(first);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM log_events WHERE service = 'idempotency-concurrent'",
+                Long.class)).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT sum(event_count) FROM fingerprint_minute_agg WHERE service = 'idempotency-concurrent'",
+                Long.class)).isEqualTo(1L);
+    }
+
+    @Test
+    void concurrentDifferentPayloadsWithSameKeyHaveOneWinner() throws Exception {
+        LogRequest first = new LogRequest(Instant.parse("2023-01-05T00:00:00Z"),
+                "idempotency-race", "prod", "ERROR", "first", null, null);
+        LogRequest second = new LogRequest(Instant.parse("2023-01-05T00:00:00Z"),
+                "idempotency-race", "prod", "ERROR", "second", null, null);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            Future<IngestResponse> a = executor.submit(() -> {
+                start.await();
+                return ingestionService.ingest(first, "competing-key");
+            });
+            Future<IngestResponse> b = executor.submit(() -> {
+                start.await();
+                return ingestionService.ingest(second, "competing-key");
+            });
+            start.countDown();
+            int successes = 0;
+            int conflicts = 0;
+            for (Future<IngestResponse> result : List.of(a, b)) {
+                try {
+                    result.get();
+                    successes++;
+                } catch (ExecutionException e) {
+                    assertThat(e.getCause()).isInstanceOf(IdempotencyConflictException.class);
+                    conflicts++;
+                }
+            }
+            assertThat(successes).isEqualTo(1);
+            assertThat(conflicts).isEqualTo(1);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM log_events WHERE service = 'idempotency-race'",
+                Long.class)).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT sum(event_count) FROM fingerprint_minute_agg WHERE service = 'idempotency-race'",
+                Long.class)).isEqualTo(1L);
+    }
+
+    @Test
+    void migrationUpgradesExistingSchemaWithoutRemovingEvents() {
+        Flyway.configure().dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
+                .schemas("flyway_upgrade_test").target("1").load().migrate();
+        jdbc.update("""
+                INSERT INTO flyway_upgrade_test.log_events
+                    (event_time, service, env, severity, message, normalized_message, fingerprint)
+                VALUES (?, 'upgrade', 'prod', 'ERROR', 'message', 'message', ?)
+                """, java.sql.Timestamp.from(Instant.parse("2023-01-01T00:00:00Z")), "a".repeat(64));
+        Flyway.configure().dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
+                .schemas("flyway_upgrade_test").load().migrate();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM flyway_upgrade_test.log_events", Long.class))
+                .isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM flyway_upgrade_test.ingestion_idempotency", Long.class))
+                .isZero();
+    }
+
+    @Test
+    void failedIngestionDoesNotReserveIdempotencyKey() {
+        LogRequest request = new LogRequest(Instant.parse("2023-01-03T00:00:00Z"),
+                "idempotency-rollback", "prod", "ERROR", "failed", null, null);
+        jdbc.execute("""
+                ALTER TABLE fingerprint_minute_agg
+                ADD CONSTRAINT test_reject_idempotent CHECK (service <> 'idempotency-rollback')
+                """);
+        try {
+            assertThatThrownBy(() -> ingestionService.ingest(request, "rollback-key"))
+                    .isInstanceOf(DatabaseException.class);
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM ingestion_idempotency WHERE idempotency_key = 'rollback-key'",
+                    Long.class)).isZero();
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM log_events WHERE service = 'idempotency-rollback'",
+                    Long.class)).isZero();
+        } finally {
+            jdbc.execute("ALTER TABLE fingerprint_minute_agg DROP CONSTRAINT test_reject_idempotent");
+        }
+        ingestionService.ingest(request, "rollback-key");
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM log_events WHERE service = 'idempotency-rollback'", Long.class)).isEqualTo(1L);
     }
 
     @Test
@@ -322,6 +476,21 @@ class LogIngestionIntegrationTest {
         assertThat(jdbc.queryForObject(
                 "SELECT sum(event_count) FROM fingerprint_minute_agg WHERE service = 'concurrency-test'", Long.class))
                 .isEqualTo((long) count);
+    }
+
+    @Test
+    void aggregateTracksFirstAndLastSeenForOutOfOrderEvents() {
+        ingestAt("out-of-order-test", "prod", "2022-01-04T00:00:40Z");
+        ingestAt("out-of-order-test", "prod", "2022-01-04T00:00:10Z");
+        var result = jdbc.queryForMap("""
+                SELECT first_seen, last_seen, event_count FROM fingerprint_minute_agg
+                WHERE service = 'out-of-order-test'
+                """);
+        assertThat(((java.sql.Timestamp) result.get("first_seen")).toInstant())
+                .isEqualTo(Instant.parse("2022-01-04T00:00:10Z"));
+        assertThat(((java.sql.Timestamp) result.get("last_seen")).toInstant())
+                .isEqualTo(Instant.parse("2022-01-04T00:00:40Z"));
+        assertThat(result.get("event_count")).isEqualTo(2L);
     }
 
     private String ingestEvent(String service, String env, String timestamp, String message, String requestId) {

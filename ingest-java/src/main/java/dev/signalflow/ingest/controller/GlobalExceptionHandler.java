@@ -3,6 +3,7 @@ package dev.signalflow.ingest.controller;
 import dev.signalflow.ingest.dto.ErrorResponse;
 import dev.signalflow.ingest.exception.DatabaseException;
 import dev.signalflow.ingest.exception.ErrorCode;
+import dev.signalflow.ingest.exception.IdempotencyConflictException;
 import dev.signalflow.ingest.exception.NormalizationException;
 import dev.signalflow.ingest.exception.ValidationException;
 import org.slf4j.Logger;
@@ -76,6 +77,12 @@ public class GlobalExceptionHandler {
         log.error("Database operation failed", ex);
         return build(HttpStatus.SERVICE_UNAVAILABLE, ErrorCode.DATABASE_ERROR,
                 "Storage is temporarily unavailable. Please retry later.", Map.of());
+    }
+
+    @ExceptionHandler(IdempotencyConflictException.class)
+    public ResponseEntity<ErrorResponse> handleIdempotencyConflict(IdempotencyConflictException ex) {
+        log.warn("Idempotency key reused for a different request");
+        return build(HttpStatus.CONFLICT, ErrorCode.IDEMPOTENCY_CONFLICT, ex.getMessage(), Map.of());
     }
 
     @ExceptionHandler(Exception.class)
