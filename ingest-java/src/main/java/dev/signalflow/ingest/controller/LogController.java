@@ -37,8 +37,8 @@ public class LogController {
     public ResponseEntity<IngestResponse> ingestLog(
             @Valid @RequestBody LogRequest request,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
-        log.info("Ingest request received service={} env={} severity={} requestId={}",
-                request.service(), request.env(), request.severity(), request.requestId());
+        log.info("Ingest request received service={} env={} severity={}",
+                request.service(), request.env(), request.severity());
         long start = System.nanoTime();
         IngestResponse result = service.ingest(request, idempotencyKey);
         log.info("Ingest request completed fingerprint={} durationMs={}",

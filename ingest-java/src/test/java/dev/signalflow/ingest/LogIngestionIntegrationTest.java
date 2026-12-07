@@ -2,15 +2,19 @@ package dev.signalflow.ingest;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.core.ConsoleAppender;
 import dev.signalflow.ingest.dto.LogRequest;
 import dev.signalflow.ingest.dto.IngestResponse;
 import dev.signalflow.ingest.dto.TopGroupsResponse;
 import dev.signalflow.ingest.exception.DatabaseException;
 import dev.signalflow.ingest.exception.IdempotencyConflictException;
 import dev.signalflow.ingest.repository.LogEventRepository;
+import dev.signalflow.ingest.logging.JsonLogEncoder;
 import dev.signalflow.ingest.service.LogIngestionService;
 import org.junit.jupiter.api.Test;
 import org.flywaydb.core.Flyway;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -69,6 +73,14 @@ class LogIngestionIntegrationTest {
 
     @Autowired
     JdbcTemplate jdbc;
+
+    @Test
+    void applicationUsesJsonLogEncoder() {
+        LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
+        var appender = context.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).getAppender("CONSOLE");
+        assertThat(appender).isInstanceOf(ConsoleAppender.class);
+        assertThat(((ConsoleAppender<?>) appender).getEncoder()).isInstanceOf(JsonLogEncoder.class);
+    }
 
     @Test
     void ingestSingleLogReturnsFingerprint() throws Exception {
@@ -345,6 +357,36 @@ class LogIngestionIntegrationTest {
 
         assertThat(groups).filteredOn(g -> g.service().equals(service))
                 .singleElement().extracting(TopGroupsResponse.GroupEntry::count).isEqualTo(2L);
+    }
+
+    @Test
+    void roundedTimestampAndAggregateUseTheSameMinute() {
+        ingestAt("microsecond-rounding", "prod", "2020-01-05T12:00:59.999999900Z");
+        List<TopGroupsResponse.GroupEntry> groups = repository.topGroups(
+                Instant.parse("2020-01-05T12:01:00Z"),
+                Instant.parse("2020-01-05T12:02:00Z"));
+        assertThat(groups).filteredOn(g -> g.service().equals("microsecond-rounding"))
+                .singleElement().extracting(TopGroupsResponse.GroupEntry::count).isEqualTo(1L);
+    }
+
+    @Test
+    void subMicrosecondBoundsAndCursorCompareAgainstStoredTimestampsExactly() {
+        String service = "microsecond-bounds";
+        String fingerprint = ingestEvent(service, "prod", "2020-01-06T12:00:10.000000Z", "Order 1 failed", "zero");
+        ingestEvent(service, "prod", "2020-01-06T12:00:10.000001Z", "Order 2 failed", "one");
+        ingestEvent(service, "prod", "2020-01-06T12:00:10.000002Z", "Order 3 failed", "two");
+        Instant from = Instant.parse("2020-01-06T12:00:10.000000001Z");
+        Instant until = Instant.parse("2020-01-06T12:00:10.000001001Z");
+
+        assertThat(repository.topGroups(from, until))
+                .filteredOn(g -> g.service().equals(service))
+                .singleElement().extracting(TopGroupsResponse.GroupEntry::count).isEqualTo(1L);
+        assertThat(repository.groupEvents(fingerprint, service, "prod", from, until, null, null, 10))
+                .extracting(e -> e.requestId()).containsExactly("one");
+        assertThat(repository.groupEvents(fingerprint, service, "prod",
+                        Instant.parse("2020-01-06T12:00:00Z"), Instant.parse("2020-01-06T12:01:00Z"),
+                        until, 1L, 10))
+                .extracting(e -> e.requestId()).containsExactly("one", "zero");
     }
 
     @Test

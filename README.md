@@ -84,6 +84,8 @@ docker compose up --build
 
 The ingest service starts on `http://localhost:8080`.  
 PostgreSQL is available on `localhost:5432` (user/pass/db all `signalflow`).
+Both ports bind to loopback, not all host interfaces. The credentials are for
+local development only.
 
 Flyway runs the schema migration automatically on startup.
 
@@ -96,14 +98,14 @@ Flyway runs the schema migration automatically on startup.
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/logs \
   -H "Content-Type: application/json" \
-  -d '{
-    "timestamp": "2026-05-29T12:00:00Z",
-    "service":   "checkout",
-    "env":       "prod",
-    "severity":  "ERROR",
-    "message":   "NullPointerException processing order 12345 for user 98",
-    "traceId":   "f47ac10b-58cc-4372-a567-0e02b2c3d479"
-  }' | jq .
+  -d "{
+    \"timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",
+    \"service\":   \"checkout\",
+    \"env\":       \"prod\",
+    \"severity\":  \"ERROR\",
+    \"message\":   \"NullPointerException processing order 12345 for user 98\",
+    \"traceId\":   \"f47ac10b-58cc-4372-a567-0e02b2c3d479\"
+  }" | jq .
 ```
 
 Expected response:
@@ -142,7 +144,9 @@ half-open interval from now minus the window up to (but excluding) now. Each
 service/environment/fingerprint combination is reported separately. Complete
 minutes use aggregates; partial boundary minutes use raw events. The same
 fingerprint can appear in more than one environment, so identify a result by
-its service, environment, and fingerprint together.
+its service, environment, and fingerprint together. Event timestamps are stored
+at PostgreSQL microsecond precision, and query bounds are compared against those
+stored values.
 
 Expected response:
 
@@ -165,8 +169,9 @@ Expected response:
 
 ### Investigate a group
 
-Use the fingerprint, service, and environment from the ranking response. Supply an
-absolute time range; `from` is inclusive and `until` is exclusive:
+Use the fingerprint, service, and environment from the ranking response. Replace
+the example timestamps with an absolute range covering the events of interest;
+`from` is inclusive and `until` is exclusive:
 
 ```bash
 curl -sG "http://localhost:8080/api/v1/groups/$FINGERPRINT/events" \
@@ -269,6 +274,9 @@ See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sq
 The raw event, its aggregate update, and any idempotency key commit in one
 transaction. Integration tests exercise rollback and concurrent updates against
 PostgreSQL; they do not prove fault tolerance under every failure mode.
+Earlier versions could put timestamps rounded across a minute boundary in the
+wrong aggregate bucket. Existing aggregates are not automatically rewritten;
+see the deployment guide for a read-only consistency check.
 
 ---
 
@@ -276,10 +284,10 @@ PostgreSQL; they do not prove fault tolerance under every failure mode.
 
 | Decision | Choice | Reason |
 |---|---|---|
-| DB | PostgreSQL 17 | Simpler than TimescaleDB for Phase 1; native partitioning is sufficient |
-| Aggregation | Write-time upsert | Keeps query latency predictable without background jobs |
+| DB | PostgreSQL 17 | Relational storage and transactional updates; tables are not partitioned |
+| Aggregation | Write-time upsert | Uses stored counts for full minutes and raw events at window boundaries |
 | Normalization | Regex (Phase 1) | Deterministic, explainable, measurable baseline for ML comparison |
-| Fingerprint | SHA-256 of (service + normalizedMsg + severity) | Stable, fast, collision-resistant |
+| Fingerprint | SHA-256 of (service + normalizedMsg + severity) | Stable and collision-resistant |
 | Framework | Spring Boot 3 + JDBC | Mature HTTP + validation + Flyway support; SQL clarity over ORM magic |
 
 ---
@@ -298,24 +306,18 @@ been verified. A public deployment is not needed to explore or run this project.
 
 ## Future phases
 
-### Phase 2 — ML enhancements (`signalflow-ml`, Python + FastAPI)
-- Sentence-embedding API for normalized messages
-- Semantic grouping: merge fingerprints with cosine similarity > threshold
-- Anomaly scoring (EWMA / z-score) to reduce alert noise
-- `semantic_group_id` stored alongside each fingerprint
-
-### Phase 3 — Evaluation + benchmarks
+### Grouping evaluation
 - Expand the illustrative hand-labeled pairs into a representative dataset
-- Compare pairwise precision/recall/F1: fingerprint-only vs ML-assisted grouping
-- Load generator (`tools/loadgen/`) measuring ingestion throughput and latency
-- Results and methodology published in README
+- Compare candidate rules against the baseline before changing fingerprints
+- Consider ML only if measured evidence shows that simpler rules are insufficient
 
 ### Operational backlog
+- Authentication, TLS, shared rate limiting, and protected metrics before public access
+- Configurable retention, backup/restore procedures, and a policy for idempotency keys
 - Baseline spike alerting (`alerts` table + optional webhook)
 - Backpressure: bounded in-memory queue + 429 when full
-- Retention jobs: raw logs 7 days, aggregates 30 days
-- Structured JSON logging + Prometheus metrics via Micrometer
 - `POST /api/v1/logs/batch` for efficient bulk ingestion
+
 ## Documentation
 
 - [Deployment guide](DEPLOYMENT.md)
