@@ -79,13 +79,13 @@ public class LogEventRepository {
      * a stable representative example.
      */
     public void upsertMinuteAggregate(LogRequest request, String normalizedMessage, String fingerprint) {
-        Instant bucket = request.timestamp().truncatedTo(ChronoUnit.MINUTES);
         Timestamp ts = Timestamp.from(request.timestamp());
         jdbc.update("""
                 INSERT INTO fingerprint_minute_agg
                     (bucket_start, service, env, fingerprint, normalized_message,
                      severity, event_count, first_seen, last_seen, sample_message)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                VALUES (date_trunc('minute', CAST(? AS timestamptz) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+                        ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT (bucket_start, service, env, fingerprint)
                 DO UPDATE SET
                     event_count   = fingerprint_minute_agg.event_count + 1,
@@ -93,7 +93,7 @@ public class LogEventRepository {
                     last_seen     = GREATEST(fingerprint_minute_agg.last_seen, EXCLUDED.last_seen),
                     sample_message = fingerprint_minute_agg.sample_message
                 """,
-                Timestamp.from(bucket),
+                ts,
                 request.service(),
                 request.env(),
                 fingerprint,
@@ -114,11 +114,17 @@ public class LogEventRepository {
                   AND event_time >= ? AND event_time < ?
                 """;
         List<Object> parameters = new ArrayList<>(List.of(
-                fingerprint, service, env, Timestamp.from(from), Timestamp.from(until)));
+                fingerprint, service, env, Timestamp.from(ceilToMicros(from)), Timestamp.from(ceilToMicros(until))));
         if (beforeTime != null) {
-            sql += " AND (event_time, id) < (?, ?)";
-            parameters.add(Timestamp.from(beforeTime));
-            parameters.add(beforeId);
+            Instant cursorTime = ceilToMicros(beforeTime);
+            if (cursorTime.equals(beforeTime)) {
+                sql += " AND (event_time, id) < (?, ?)";
+                parameters.add(Timestamp.from(cursorTime));
+                parameters.add(beforeId);
+            } else {
+                sql += " AND event_time < ?";
+                parameters.add(Timestamp.from(cursorTime));
+            }
         }
         sql += " ORDER BY event_time DESC, id DESC LIMIT ?";
         parameters.add(limit);
@@ -136,6 +142,8 @@ public class LogEventRepository {
      * Full minutes use aggregates; boundary minutes use raw events.
      */
     public List<TopGroupsResponse.GroupEntry> topGroups(Instant since, Instant until) {
+        since = ceilToMicros(since);
+        until = ceilToMicros(until);
         Instant firstFullMinute = since.truncatedTo(ChronoUnit.MINUTES);
         if (!firstFullMinute.equals(since)) {
             firstFullMinute = firstFullMinute.plus(1, ChronoUnit.MINUTES);
@@ -185,5 +193,11 @@ public class LogEventRepository {
                         rs.getLong("total_count")),
                 Timestamp.from(since), Timestamp.from(until),
                 Timestamp.from(firstFullMinute), Timestamp.from(endOfFullMinutes));
+    }
+
+    private static Instant ceilToMicros(Instant instant) {
+        // Stored timestamps have microsecond precision, so both half-open bounds round up.
+        Instant truncated = instant.truncatedTo(ChronoUnit.MICROS);
+        return truncated.equals(instant) ? instant : truncated.plus(1, ChronoUnit.MICROS);
     }
 }

@@ -46,7 +46,7 @@ public class GlobalExceptionHandler {
     /** Malformed JSON or wrong field types (e.g. non-ISO timestamp). */
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ErrorResponse> handleMalformedJson(HttpMessageNotReadableException ex) {
-        log.warn("Malformed request body: {}", ex.getMostSpecificCause().getMessage());
+        log.warn("Malformed request body");
         return build(HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST,
                 "Malformed JSON or invalid field type. timestamp must be ISO-8601 (e.g. 2024-01-01T00:00:00Z).",
                 Map.of());
