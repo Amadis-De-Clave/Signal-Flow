@@ -10,10 +10,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessResourceException;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
-import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -39,10 +39,9 @@ class LogIngestionServiceTest {
         registry = new SimpleMeterRegistry();
         TransactionTemplate tx = mock(TransactionTemplate.class);
         doAnswer(inv -> {
-            Consumer<Object> c = inv.getArgument(0);
-            c.accept(null);
-            return null;
-        }).when(tx).executeWithoutResult(any());
+            TransactionCallback<IngestResponse> callback = inv.getArgument(0);
+            return callback.doInTransaction(null);
+        }).when(tx).execute(any());
         service = new LogIngestionService(
                 new NormalizationService(), new FingerprintService(), repository, tx, registry);
     }

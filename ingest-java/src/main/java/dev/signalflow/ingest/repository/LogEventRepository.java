@@ -2,6 +2,7 @@ package dev.signalflow.ingest.repository;
 
 import dev.signalflow.ingest.dto.LogRequest;
 import dev.signalflow.ingest.dto.GroupEventsResponse;
+import dev.signalflow.ingest.dto.IngestResponse;
 import dev.signalflow.ingest.dto.TopGroupsResponse;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -14,6 +15,8 @@ import java.util.List;
 
 @Repository
 public class LogEventRepository {
+
+    public record IdempotencyRecord(String requestHash, IngestResponse response) {}
 
     private final JdbcTemplate jdbc;
 
@@ -31,6 +34,24 @@ public class LogEventRepository {
                 Boolean.class,
                 fingerprint);
         return Boolean.TRUE.equals(exists);
+    }
+
+    public boolean reserveIdempotencyKey(String key, String requestHash, IngestResponse response) {
+        return jdbc.update("""
+                INSERT INTO ingestion_idempotency
+                    (idempotency_key, request_hash, fingerprint, normalized_message)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """, key, requestHash, response.fingerprint(), response.normalizedMessage()) == 1;
+    }
+
+    public IdempotencyRecord findIdempotencyKey(String key) {
+        return jdbc.queryForObject("""
+                SELECT request_hash, fingerprint, normalized_message
+                FROM ingestion_idempotency WHERE idempotency_key = ?
+                """, (rs, rowNum) -> new IdempotencyRecord(
+                rs.getString("request_hash"),
+                new IngestResponse(rs.getString("fingerprint"), rs.getString("normalized_message"))), key);
     }
 
     public void saveLogEvent(LogRequest request, String normalizedMessage, String fingerprint) {
@@ -53,7 +74,7 @@ public class LogEventRepository {
 
     /**
      * Upserts the per-minute aggregate bucket for the given event.
-     * On conflict the count is incremented and last_seen is advanced;
+     * On conflict the count and first/last seen times are updated;
      * the original sample_message is preserved so the group always has
      * a stable representative example.
      */
@@ -68,6 +89,7 @@ public class LogEventRepository {
                 ON CONFLICT (bucket_start, service, env, fingerprint)
                 DO UPDATE SET
                     event_count   = fingerprint_minute_agg.event_count + 1,
+                    first_seen    = LEAST(fingerprint_minute_agg.first_seen, EXCLUDED.first_seen),
                     last_seen     = GREATEST(fingerprint_minute_agg.last_seen, EXCLUDED.last_seen),
                     sample_message = fingerprint_minute_agg.sample_message
                 """,

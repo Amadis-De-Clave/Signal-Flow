@@ -5,6 +5,7 @@ import dev.signalflow.ingest.dto.GroupEventsResponse;
 import dev.signalflow.ingest.dto.LogRequest;
 import dev.signalflow.ingest.dto.TopGroupsResponse;
 import dev.signalflow.ingest.exception.DatabaseException;
+import dev.signalflow.ingest.exception.IdempotencyConflictException;
 import dev.signalflow.ingest.exception.ValidationException;
 import dev.signalflow.ingest.repository.LogEventRepository;
 import io.micrometer.core.instrument.Counter;
@@ -21,6 +22,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Orchestrates the ingestion pipeline:
@@ -28,11 +30,11 @@ import java.util.List;
  *
  * <p>Micrometer metrics emitted:
  * <ul>
- *   <li>{@code signalflow.ingest.events} (counter) — total events accepted</li>
+ *   <li>{@code signalflow.ingest.events} (counter) — successful requests, including replays</li>
  *   <li>{@code signalflow.ingest.errors} (counter) — events that threw an exception</li>
  *   <li>{@code signalflow.ingest.latency} (timer) — end-to-end ingest latency</li>
- *   <li>{@code signalflow.dedup.total} (counter) — total fingerprint computations</li>
- *   <li>{@code signalflow.dedup.hits} (counter) — fingerprints that matched an existing group</li>
+ *   <li>{@code signalflow.dedup.total} (counter) — new-event persistence attempts, including retries</li>
+ *   <li>{@code signalflow.dedup.hits} (counter) — attempts whose fingerprint matched an existing group</li>
  *   <li>{@code signalflow.query.latency} (timer, tag bucket_mode) — topGroups query latency</li>
  * </ul>
  */
@@ -88,19 +90,28 @@ public class LogIngestionService {
      * runs in its own transaction.
      */
     public IngestResponse ingest(LogRequest request) {
+        return ingest(request, null);
+    }
+
+    public IngestResponse ingest(LogRequest request, String idempotencyKey) {
         validate(request);
+        if (idempotencyKey != null && !idempotencyKey.matches("[A-Za-z0-9._~-]{1,128}")) {
+            throw new ValidationException("Idempotency-Key must contain 1-128 ASCII letters, digits, '.', '_', '~', or '-'.");
+        }
         return ingestLatency.record(() -> {
             try {
                 String normalized = normalization.normalize(request.message());
                 String fp = fingerprinting.fingerprint(request.service(), normalized, request.severity());
                 log.debug("Computed fingerprint={} service={}", fp, request.service());
 
-                persistWithRetry(request, normalized, fp);
+                String requestHash = idempotencyKey == null ? null : RequestHash.of(request);
+                IngestResponse response = persistWithRetry(request, new IngestResponse(fp, normalized),
+                        idempotencyKey, requestHash);
 
                 ingestEvents.increment();
-                log.info("Event ingested fingerprint={} service={} severity={}",
-                        fp, request.service(), request.severity());
-                return new IngestResponse(fp, normalized);
+                log.info("Ingest request accepted fingerprint={} service={} severity={}",
+                        response.fingerprint(), request.service(), request.severity());
+                return response;
             } catch (RuntimeException e) {
                 ingestErrors.increment();
                 throw e;
@@ -128,12 +139,13 @@ public class LogIngestionService {
         }
     }
 
-    private void persistWithRetry(LogRequest request, String normalized, String fp) {
+    private IngestResponse persistWithRetry(LogRequest request, IngestResponse response,
+                                           String key, String requestHash) {
         long backoff = INITIAL_BACKOFF_MS;
         for (int attempt = 1; ; attempt++) {
             try {
-                transactionTemplate.executeWithoutResult(status -> persist(request, normalized, fp));
-                return;
+                return Objects.requireNonNull(transactionTemplate.execute(
+                        status -> persist(request, response, key, requestHash)));
             } catch (TransientDataAccessException e) {
                 if (attempt >= MAX_ATTEMPTS) {
                     throw new DatabaseException("Database unavailable after " + attempt + " attempts", e);
@@ -148,15 +160,24 @@ public class LogIngestionService {
         }
     }
 
-    private void persist(LogRequest request, String normalized, String fp) {
+    private IngestResponse persist(LogRequest request, IngestResponse response, String key, String requestHash) {
+        if (key != null && !repository.reserveIdempotencyKey(key, requestHash, response)) {
+            LogEventRepository.IdempotencyRecord previous = repository.findIdempotencyKey(key);
+            if (!previous.requestHash().equals(requestHash)) {
+                throw new IdempotencyConflictException();
+            }
+            return previous.response();
+        }
+        String fp = response.fingerprint();
         dedupTotal.increment();
         boolean isKnown = repository.fingerprintExists(fp);
         if (isKnown) {
             dedupHits.increment();
             log.debug("Duplicate fingerprint={}", fp);
         }
-        repository.saveLogEvent(request, normalized, fp);
-        repository.upsertMinuteAggregate(request, normalized, fp);
+        repository.saveLogEvent(request, response.normalizedMessage(), fp);
+        repository.upsertMinuteAggregate(request, response.normalizedMessage(), fp);
+        return response;
     }
 
     private void sleep(long millis) {
