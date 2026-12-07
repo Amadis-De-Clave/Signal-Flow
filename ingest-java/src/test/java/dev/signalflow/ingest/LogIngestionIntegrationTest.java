@@ -11,6 +11,7 @@ import dev.signalflow.ingest.exception.DatabaseException;
 import dev.signalflow.ingest.exception.IdempotencyConflictException;
 import dev.signalflow.ingest.repository.LogEventRepository;
 import dev.signalflow.ingest.logging.JsonLogEncoder;
+import dev.signalflow.ingest.retention.RetentionJob;
 import dev.signalflow.ingest.service.LogIngestionService;
 import org.junit.jupiter.api.Test;
 import org.flywaydb.core.Flyway;
@@ -19,10 +20,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.context.ApplicationContext;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -36,6 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -74,12 +79,100 @@ class LogIngestionIntegrationTest {
     @Autowired
     JdbcTemplate jdbc;
 
+    @Autowired
+    TransactionTemplate transactions;
+
+    @Autowired
+    ApplicationContext applicationContext;
+
     @Test
     void applicationUsesJsonLogEncoder() {
         LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
         var appender = context.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).getAppender("CONSOLE");
         assertThat(appender).isInstanceOf(ConsoleAppender.class);
         assertThat(((ConsoleAppender<?>) appender).getEncoder()).isInstanceOf(JsonLogEncoder.class);
+    }
+
+    @Test
+    void retentionIsDisabledByDefault() {
+        assertThat(applicationContext.getBeansOfType(RetentionJob.class)).isEmpty();
+    }
+
+    @Test
+    void retentionDeletesOnlyOldEventsAndKeepsIdempotencyKeys() {
+        Instant now = Instant.parse("2001-01-10T12:00:30Z");
+        LogRequest old = new LogRequest(Instant.parse("2001-01-05T00:00:00Z"),
+                "retention-test", "prod", "ERROR", "Order 1 failed", null, null);
+        IngestResponse response = ingestionService.ingest(old, "retention-preserved-key");
+        ingestAt("retention-test", "prod", "2001-01-07T11:59:59Z");
+        ingestAt("retention-test", "prod", "2001-01-07T12:00:00Z");
+        ingestAt("retention-test", "prod", "2001-01-08T00:00:00Z");
+        ingestAt("retention-test", "prod", "2001-01-09T00:00:00Z");
+
+        RetentionJob.Result result = new RetentionJob(jdbc, transactions, 2, 3).runOnce(now);
+        assertThat(result.acquired()).isTrue();
+        assertThat(result.rawDeleted()).isEqualTo(4);
+        assertThat(result.aggregatesDeleted()).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM log_events WHERE service = 'retention-test'",
+                Long.class)).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM fingerprint_minute_agg WHERE service = 'retention-test'",
+                Long.class)).isEqualTo(3L);
+        assertThat(ingestionService.ingest(old, "retention-preserved-key")).isEqualTo(response);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM log_events WHERE service = 'retention-test'",
+                Long.class)).isEqualTo(1L);
+    }
+
+    @Test
+    void retentionRollsBackRawDeletionIfAggregateDeletionFails() {
+        ingestAt("retention-rollback", "prod", "2000-01-01T00:00:00Z");
+        jdbc.execute("""
+                CREATE FUNCTION reject_test_retention() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF OLD.service = 'retention-rollback' THEN
+                        RAISE EXCEPTION 'test aggregate deletion failure';
+                    END IF;
+                    RETURN OLD;
+                END
+                $$
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER reject_test_retention
+                BEFORE DELETE ON fingerprint_minute_agg
+                FOR EACH ROW EXECUTE FUNCTION reject_test_retention()
+                """);
+        try {
+            assertThatThrownBy(() -> new RetentionJob(jdbc, transactions, 2, 3)
+                    .runOnce(Instant.parse("2000-01-10T00:00:00Z")))
+                    .isInstanceOf(DataAccessException.class);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM log_events WHERE service = 'retention-rollback'",
+                    Long.class)).isEqualTo(1L);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM fingerprint_minute_agg WHERE service = 'retention-rollback'",
+                    Long.class)).isEqualTo(1L);
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_test_retention ON fingerprint_minute_agg");
+            jdbc.execute("DROP FUNCTION reject_test_retention()");
+            jdbc.update("DELETE FROM log_events WHERE service = 'retention-rollback'");
+            jdbc.update("DELETE FROM fingerprint_minute_agg WHERE service = 'retention-rollback'");
+        }
+    }
+
+    @Test
+    void retentionSkipsWhenAnotherInstanceHoldsTheDatabaseLock() {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            transactions.executeWithoutResult(status -> {
+                jdbc.queryForObject("SELECT pg_advisory_xact_lock(?, ?)", Object.class, 0x53464c57, 1);
+                Future<RetentionJob.Result> result = executor.submit(() ->
+                        new RetentionJob(jdbc, transactions, 2, 3).runOnce(Instant.parse("2001-01-10T12:00:00Z")));
+                try {
+                    assertThat(result.get(10, TimeUnit.SECONDS).acquired()).isFalse();
+                } catch (Exception e) {
+                    throw new AssertionError("Concurrent retention check failed", e);
+                }
+            });
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

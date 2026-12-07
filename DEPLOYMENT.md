@@ -13,6 +13,8 @@ environment variables from the provider's secret manager:
 DATABASE_URL=jdbc:postgresql://<managed-db-host>:5432/<database>
 DATABASE_USER=<database-user>
 DATABASE_PASSWORD=<secret>
+SIGNALFLOW_AUTH_REQUIRED=true
+SIGNALFLOW_API_KEY=<random-secret>
 PORT=<provider-assigned-port>
 ```
 
@@ -28,7 +30,60 @@ Console logs are JSON-encoded, including correlation IDs and exceptions. Service
 environment and severity values are logged; database errors may also include
 diagnostic details. Stored raw messages, identifiers and idempotency records can
 contain sensitive data. Limit access and configure retention and backups according
-to your own requirements; this project does not delete data automatically.
+to your own requirements; retention is disabled by default.
+
+## API authentication
+
+The local default has no authentication and is only suitable for a trusted
+environment. For other environments, set `SIGNALFLOW_AUTH_REQUIRED=true` and
+provide `SIGNALFLOW_API_KEY` through a secret manager. The application refuses
+to start if authentication is required and the key is missing or malformed.
+The key must contain 32–128 ASCII letters, digits, or `._~-`; generate a random
+secret, for example with `openssl rand -hex 32`. If a valid key is configured,
+authentication is enabled even if `SIGNALFLOW_AUTH_REQUIRED` is false.
+
+Clients send `Authorization: Bearer <key>`. All routes, including metrics,
+require the key except GET/HEAD requests to `/actuator/health`,
+`/actuator/health/liveness`, and `/actuator/health/readiness`. Invalid or missing
+credentials return HTTP 401. Configure monitoring clients accordingly.
+
+This is a single shared key with full read/write access, not per-user
+authorization, tenant isolation, or an audit system. Protect the key, rotate it
+by updating all clients and restarting the service, and avoid passing it in URLs
+or committing it. Use TLS, a gateway and shared rate limiting; do not expose the
+container directly. The local benchmark scripts assume authentication is disabled
+and should only run against an isolated local stack.
+
+## Optional event retention
+
+Retention is **disabled by default**. Enabling it permanently deletes data;
+choose a policy and verify backups and restores first. To opt in, set:
+
+```text
+SIGNALFLOW_RETENTION_ENABLED=true
+SIGNALFLOW_RETENTION_RAW_DAYS=7
+SIGNALFLOW_RETENTION_AGGREGATE_DAYS=30
+SIGNALFLOW_RETENTION_INTERVAL=PT1H
+```
+
+These periods are examples, not recommendations. Raw retention must be 2–36500
+days, and aggregate retention must be at least the raw period and at most 36500
+days. The minimum protects the 24-hour ranking window and its raw boundary
+minutes. The interval is an ISO-8601 duration between one minute and seven days.
+Invalid or missing periods cause startup to fail when retention is enabled.
+
+After the first interval and at each subsequent interval, the job deletes at most
+1,000 raw events and 1,000 aggregate buckets in a transaction. A PostgreSQL
+advisory lock avoids overlapping jobs across instances. Deletion is based on
+**event time**, not ingestion time: a late old event can be deleted on the next
+run. A backlog or locked rows can delay deletion; monitor the logged batch counts
+and database size. Aggregate samples can contain raw messages and remain until
+aggregate retention expires.
+
+Idempotency records are never deleted by this job and contain normalized messages
+and fingerprints. Replaying a retained key returns its original response even if
+the raw event has been removed. Account for these records, database backups, and
+logs separately when defining data-deletion requirements.
 
 ## Checking existing aggregate counts
 
@@ -58,7 +113,8 @@ FULL OUTER JOIN fingerprint_minute_agg a
 WHERE coalesce(raw.raw_count, 0) <> coalesce(a.event_count, 0);
 ```
 
-Differences can have other causes, including removed raw data. Investigate and
+Differences can have other causes, including retention of aggregates longer than
+raw events. Investigate and
 back up the database before choosing a repair; the project does not provide an
 automatic rebuild and the check cannot prove the correctness of individual messages.
 
@@ -74,10 +130,9 @@ The service binds to loopback for a TLS-terminating reverse proxy. Restrict the
 database to the service network and use a managed secret store where possible. Do not
 publish Actuator metrics endpoints to the public internet.
 
-## Access control limitation
+## Public access limitation
 
-The ingestion API does not currently authenticate clients. Do not expose its ingestion
-or query routes directly to untrusted users. Add an authenticated gateway, TLS, and
-shared rate limiting before public use; configure that gateway to deny direct access
-to the container and to allow only the Actuator health routes required by the hosting
-platform.
+The shared key alone does not make the service safe for public access. Add an
+authenticated gateway, TLS, shared rate limiting, and suitable authorization before
+public use; configure the gateway to deny direct access to the container and to
+allow only the Actuator health routes required by the hosting platform.
