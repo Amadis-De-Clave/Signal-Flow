@@ -12,6 +12,16 @@ spring:
     serialization:
       write-dates-as-timestamps: false
 
+signalflow:
+  auth:
+    required: ${SIGNALFLOW_AUTH_REQUIRED:false}
+    api-key: ${SIGNALFLOW_API_KEY:}
+  retention:
+    enabled: ${SIGNALFLOW_RETENTION_ENABLED:false}
+    raw-days: ${SIGNALFLOW_RETENTION_RAW_DAYS:0}
+    aggregate-days: ${SIGNALFLOW_RETENTION_AGGREGATE_DAYS:0}
+    interval: ${SIGNALFLOW_RETENTION_INTERVAL:PT1H}
+
 server:
   port: ${PORT:8080}
 

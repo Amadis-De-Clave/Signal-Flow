@@ -85,7 +85,8 @@ docker compose up --build
 The ingest service starts on `http://localhost:8080`.  
 PostgreSQL is available on `localhost:5432` (user/pass/db all `signalflow`).
 Both ports bind to loopback, not all host interfaces. The credentials are for
-local development only.
+local development only. Authentication is disabled by default; do not expose
+this local stack to untrusted clients.
 
 Flyway runs the schema migration automatically on startup.
 
@@ -269,6 +270,10 @@ Pre-aggregated counts per fingerprint per minute bucket.
 Updated atomically via `INSERT … ON CONFLICT DO UPDATE`.  
 Powers complete-minute `/groups/top` counts; boundary minutes use raw events.
 
+### `ingestion_idempotency`
+Stores idempotency keys, request hashes and original responses for retry safety.
+Keys are not automatically deleted, including when event retention is enabled.
+
 See [`db/migrations/V1__initial_schema.sql`](db/migrations/V1__initial_schema.sql) for the full DDL.
 
 The raw event, its aggregate update, and any idempotency key commit in one
@@ -312,8 +317,8 @@ been verified. A public deployment is not needed to explore or run this project.
 - Consider ML only if measured evidence shows that simpler rules are insufficient
 
 ### Operational backlog
-- Authentication, TLS, shared rate limiting, and protected metrics before public access
-- Configurable retention, backup/restore procedures, and a policy for idempotency keys
+- TLS, shared rate limiting, authorization boundaries, and a protected gateway before public access
+- Backup/restore procedures and a deletion policy for idempotency keys
 - Baseline spike alerting (`alerts` table + optional webhook)
 - Backpressure: bounded in-memory queue + 429 when full
 - `POST /api/v1/logs/batch` for efficient bulk ingestion
